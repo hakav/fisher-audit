@@ -80,6 +80,11 @@ class FisherAuditor:
     def __init__(self, adapter: HFSuffixAdapter):
         self.adapter = adapter
 
+    @classmethod
+    def from_model(cls, model, tokenizer, cut_layer, device=None, dtype=torch.float32):
+        """Wrap a Hugging Face causal LM directly without creating HFSuffixAdapter manually."""
+        return cls(HFSuffixAdapter(model, tokenizer, cut_layer=cut_layer, device=device, dtype=dtype))
+
     def prepare_prompt(self, prompt):
         """Accept a prepared state, token IDs, or a string to tokenize as given."""
         if isinstance(prompt, PromptState):

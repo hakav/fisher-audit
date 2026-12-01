@@ -155,3 +155,11 @@ def test_fisher_covariance_at_small_positive_target_mass():
     exact = (np.diag(p) - np.outer(p, p)) @ v
     np.testing.assert_allclose(apply_fisher_cov(p, v, targets), exact, rtol=1e-12)
     assert v @ exact == pytest.approx(curvature_terms(p, v, targets)["quadratic"], rel=1e-12)
+
+
+def test_from_model_constructor():
+    auditor = FisherAuditor.from_model(_tiny(Qwen2Config, Qwen2ForCausalLM, {}), tokenizer=None, cut_layer=1, device="cpu")
+    assert isinstance(auditor.adapter, HFSuffixAdapter)
+    assert auditor.adapter.cut_layer == 1
+    state = auditor.prepare_prompt([1, 2, 4, 8])
+    assert state.h_cut.shape == (32,)
