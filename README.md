@@ -2,9 +2,9 @@
 
 **A diagnostic profiler for activation steering and intermediate-layer edits on HuggingFace language models.**
 
-When you add a steering vector (such as a difference-of-means / CAA vector, linear probe, or SAE direction) to a hidden layer of a language model, it is usually a black box: you change the model's internal state, check one coarse accuracy number, and hope nothing else broke.
+When you add a steering vector to a hidden layer of a language model, it is usually a black box: you change the model's internal state, check one coarse accuracy number, and hope nothing else broke.
 
-`fisher-audit` lets you inspect what a steering vector actually does before and during an edit—using only exact first derivatives of the model (zero second-order autodiff):
+`fisher-audit` lets you inspect what a steering vector actually does before and during an edit, using only exact first derivatives of the model:
 
 1. **See which exact words your edit disturbs** across the entire vocabulary (`audit_vector`).
 2. **Check whether your vector is aligned with the real task gradient** and whether cross-prompt behavior is controlled by the final token or earlier prompt context (`audit_vector`, `prefix_token_split`).
@@ -224,7 +224,7 @@ Nearly half (**48.5%**) of the task gradient's variation across these prompts co
 
 ---
 
-## How the Math Works (No Hidden Jargon)
+## How the Math Works
 
 Hold all earlier prompt tokens fixed and let $h \in \mathbb{R}^d$ be the activation vector entering `cut_layer` at the final prompt token. The remaining layers map $h$ to next-token scores $z(h) \in \mathbb{R}^V$ and probabilities $p(h) = \operatorname{softmax}(z(h))$.
 
@@ -250,7 +250,7 @@ Hold all earlier prompt tokens fixed and let $h \in \mathbb{R}^d$ be the activat
 
 ## When Fisher Wrapping Helps — and When It Doesn't
 
-`fisher-audit` is designed as an **honest diagnostic tool**, not a universal steering upgrade:
+`fisher-audit` is designed as a diagnostic tool:
 
 - **Works well:** Auditing any steering vector or final-token patch; small-to-moderate edits on open-ended text (improved 24-token trajectory efficiency in 64/64 tests and raised 16-step sustained steering by ~25% when recomputed per token); shielding unrelated neutral prompts from collateral KL damage.
 - **Does not solve:** Large single-token jumps (18%–45% of activation norm) needed to flip entrenched answers on hard forced-choice prompts—once `QBR` spikes, the local low-curvature valley hits nonlinear walls and loses its Pareto advantage over unwrapped gradient steering.
