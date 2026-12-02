@@ -101,21 +101,22 @@ def main():
     print(report.summary())
 
     row = report.per_prompt[0]
-    print(f"\nCosine(base, wrapped) = {row['cosine_to_base']:.4f}  |  "
-          f"Linear efficiency (base -> wrapped): {row['e_lin_base']:+.2f} -> {row['e_lin_wrapped']:+.2f}")
-    print("\nTop colliding tokens (full-vocabulary local KL share):")
-    print(f"  {'Token':<14} {'Clean p':>9} {'KL share':>10} {'After wrap':>12}")
+    print(f"\nCosine(raw, wrapped) = {row['cosine_to_base']:.4f}  |  "
+          f"Steering efficiency (margin slope / sqrt(KL curvature)): "
+          f"{row['e_lin_base']:+.2f} -> {row['e_lin_wrapped']:+.2f}")
+    print("\nTop colliding tokens (words absorbing the most tiny-step KL change):")
+    print(f"  {'Token':<14} {'Clean prob':>10} {'Share of KL':>12} {'Left after wrap':>16}")
     for item in row["top_tokens"]:
-        print(f"  {item['token_repr']:<14} {item['probability']:>9.4f} "
-              f"{item['base_kl_share']:>9.1%} {item['post_fisher_retention']:>11.1%}")
+        print(f"  {item['token_repr']:<14} {item['probability']:>10.4f} "
+              f"{item['base_kl_share']:>11.1%} {item['post_fisher_retention']:>15.1%}")
 
-    print("\nFinite-step check (QBR ~ 1 means quadratic local geometry still holds):")
-    print(f"  {'Step':>6} {'Base KL':>10} {'Wrap KL':>10} {'Base dMargin':>14} {'Wrap dMargin':>14} {'Base QBR':>10} {'Wrap QBR':>10}")
+    print("\nFinite-step check (QBR ~ 1 means the local quadratic prediction still holds):")
+    print(f"  {'Step':>6} {'Raw KL':>10} {'Wrap KL':>10} {'Raw dMargin':>13} {'Wrap dMargin':>14} {'Raw QBR':>9} {'Wrap QBR':>10}")
     for step_str, entry in row["qbr_profile"].items():
         b, w = entry["base"], entry["wrapped"]
         print(f"  {float(step_str):>5.0%} {b['kl_actual']:>10.5f} {w['kl_actual']:>10.5f} "
-              f"{b['margin_shift']:>+14.4f} {w['margin_shift']:>+14.4f} "
-              f"{b['qbr']:>10.2f} {w['qbr']:>10.2f}")
+              f"{b['margin_shift']:>+13.4f} {w['margin_shift']:>+14.4f} "
+              f"{b['qbr']:>9.2f} {w['qbr']:>10.2f}")
 
     # -------------------------------------------------------------------------
     # Step 4: Wrap v with quiet_wrap — fixed step size AND equal-KL budget

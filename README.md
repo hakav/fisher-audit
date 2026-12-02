@@ -1,26 +1,22 @@
 # fisher-audit
 
-**A diagnostic profiler for activation steering and intermediate-layer edits on HuggingFace language models.**
+A diagnostic tool for inspecting and shaping activation-steering edits on HuggingFace causal language models.
 
-When you add a steering vector to a hidden layer of a language model, it is usually a black box: you change the model's internal state, check one coarse accuracy number, and hope nothing else broke.
+Adding a steering vector to an intermediate hidden layer shifts the model's entire next-token probability distribution, often disturbing unrelated words in ways a single accuracy metric misses. `fisher-audit` uses exact first derivatives of the remaining layers to show which tokens an edit moves, rotate out unwanted side effects, and check how much of the target behavior depends on earlier prompt context.
 
-`fisher-audit` lets you inspect what a steering vector actually does before and during an edit, using only exact first derivatives of the model:
+## Features
 
-1. **See which exact words your edit disturbs** across the entire vocabulary (`audit_vector`).
-2. **Check whether your vector is aligned with the real task gradient** and whether cross-prompt behavior is controlled by the final token or earlier prompt context (`audit_vector`, `prefix_token_split`).
-3. **Rotate out prompt-specific word collisions** while protecting chosen answer tokens, and get an automatic warning the moment a step size becomes too large for local geometry to hold (`quiet_wrap`).
+- **`audit_vector(auditor, prompts, vector, ...)`** — Measures how adding a unit steering vector $u$ to the hidden state $h$ at `cut_layer` changes the next-token probability distribution $p(h) = \mathrm{softmax}(z(h))$.
+  - *Per-token KL breakdown:* For a small step $\alpha u$, the KL divergence between $p(h)$ and $p(h + \alpha u)$ has second-order Taylor approximation $\frac{1}{2}\alpha^2 \sum_t p_t (a_t - \bar{a})^2$, where $a_t = \nabla_h z_t(h)^\top u$ is the directional derivative of token $t$'s logit along $u$ and $\bar{a} = \sum_t p_t a_t$. Each token's term $p_t (a_t - \bar{a})^2$ is nonnegative, so `audit_vector` ranks vocabulary tokens by their fraction of this sum, showing which specific words are most disturbed (for example, an unrelated word from the prompt, or multiple-choice answer letters like `'A'` and `'C'` leaking into open-ended answers).
+  - *Task-gradient alignment:* If you pass `task_margins=(pos_id, neg_id)`, it computes $\nabla_h (z_{\mathrm{pos}}(h) - z_{\mathrm{neg}}(h))$, the steepest hidden-layer direction increasing that logit difference, and checks whether $u$ aligns with it.
+  - *Finite-step accuracy (`QBR`):* At finite step sizes (`eval_rel_steps`, specified as fractions of $\|h\|$), it reports the quadratic breakdown ratio `QBR`. This is defined as the ratio of the actual measured KL divergence and its second-order Taylor approximation $\frac{1}{2}\alpha^2 \sum_t p_t (a_t - \bar{a})^2$. Values near `1` mean the second-order approximation holds at that step size, while values above `2` mean higher-order nonlinearities dominate.
+- **`quiet_wrap(auditor, state, vector, ...)`:** Rotates a steering vector $v$ slightly to reduce unwanted next-token probability changes on a given prompt. Writing the second-order KL coefficient above as $u^\top F(h) u$ defines the Fisher information matrix $F(h)$ of the next-token distribution with respect to $h$. `quiet_wrap` computes the damped direction $(F(h) + \eta \lambda_{\max} I)^{-1} v$, where $\lambda_{\max}$ is the largest eigenvalue of $F(h)$ and damping $\eta > 0$ (typically `0.1`–`0.3`) trades off staying close to $v$ against reducing KL. It solves this system with 8 steps of the Lanczos algorithm using only matrix-vector products $F(h)w$ (each computed from one forward directional derivative and one backward gradient, without forming the full matrix). The resulting unit vector is scaled either to a fixed relative step size (`rel_step`) or to match a target measured KL (`kl_target`), emitting warnings if the step hits `max_rel_step` or `QBR > 2`. Passing `protect_tokens` (for example, `["A", "B"]` on a multiple-choice prompt) removes probability shifts *between* those tokens from $F(h)$, penalizing only probability leaking onto the rest of the vocabulary.
+- **`prefix_token_split(auditor, train_prompts, val_prompts, margin_fn)`:** Measures why the task gradient $g(c, h)$ varies across prompts, where $c$ is the cached attention state of earlier prompt tokens and $h$ is the final token's hidden state at `cut_layer`. Letting $\bar{h}$ be the mean final-token state on `train_prompts`, it splits each validation prompt's deviation from the training mean gradient into three additive terms:
+  1. *Final-token variation* (`token_share`): $g(c, h) - g(c, \bar{h})$, the change caused by the final token's state $h$ differing from $\bar{h}$.
+  2. *Earlier-prefix variation* (`prefix_share`): $g(c, \bar{h}) - \mathrm{mean}_{c' \in \mathrm{train}} g(c', \bar{h})$, the change caused by earlier prompt tokens $c$ altering how downstream layers behave.
+  3. *Averaging residual* (`jensen_share`): $\mathrm{mean}_{c' \in \mathrm{train}} g(c', \bar{h}) - \mathrm{mean}_{(c', h') \in \mathrm{train}} g(c', h')$, the difference between evaluating at the mean state $\bar{h}$ versus averaging the gradients (constant across prompts sharing the same readout, so its centered variance share is 0 for a single fixed readout).
 
----
-
-## What It Catches in Practice (`Qwen2.5-1.5B-Instruct`)
-
-- **Hidden single-word side effects:** Across all 151,936 vocabulary tokens, the top 10 words absorb **39%–68%** of a steering vector's local probability disturbance. On a prompt ending in *"The laboratory used a battery and two metal plates. The first speaker talked at length about the"*, the single word `' battery'` absorbed **40.9%** of a topic-steering vector's local disturbance—and Fisher wrapping cut that collision to **5.9%** of its original size.
-- **Format leakage:** Auditing a multiple-choice anti-sycophancy vector on open-ended chat prompts immediately caught the tokens `'A'` (**35.4%**) and `'C'` (**59.7%**) leaking into free-form answers.
-- **Broken steering directions:** On a factual sycophancy benchmark across layers 12, 16, and 20, a standard system-prompt difference-of-means vector had cosine similarity **0.012–0.033** with the actual truth-margin gradient and corrected **0/15** baseline errors at 4%–18% steps, whereas the gradient direction corrected **5/15** errors at layer 16 (12% step) with 100% retention of already-correct answers.
-- **Target self-damping:** When two answer tokens (`A` and `B`) already hold 99.9% of probability mass, standard full-vocabulary KL regularization actively fights changing them (crushing `'B'` to **1.9%** of its original movement on one test prompt). Protecting `{A, B}` with the off-target Fisher operator (`protect_tokens`) fixes this and improves local efficiency on **44/48** prompts at layer 16.
-- **Large-step breakdown:** The built-in Quadratic Breakdown Ratio (`QBR`) flags when a large single-token edit walks out of the smooth local regime (e.g., jumping to `2.05` median / `9.70` p90 at an 18% step on layer 16).
-
----
+  A large `prefix_share` means any static edit applied only at the final token misses much of the cross-prompt variation.
 
 ## Install
 
@@ -32,23 +28,15 @@ cd fisher-audit
 python -m pip install -e ".[dev]"
 ```
 
-Tested on **Qwen2 / Qwen2.5**, **Llama**, **Mistral**, and **Gemma2** (including logit softcapping), on CUDA GPUs, Apple Metal (`mps`), and CPU.
+**Supported model families:** Qwen2 / Qwen2.5, Llama, Mistral, and Gemma2 (including logit softcapping).
 
----
+**Tested environments:** CPU synthetic unit tests across all four model families, and Apple Metal (`mps`) on `Qwen/Qwen2.5-1.5B-Instruct`. CUDA (`--device cuda`) is supported in code for larger models on GPUs. Full CUDA runs have not yet been benchmarked here.
 
-## Worked Example: End-to-End Steering Workflow
+## Example
 
-This complete walkthrough builds a **science vs. law** steering vector on `Qwen/Qwen2.5-1.5B-Instruct` via difference of means (CAA), audits its hidden token collisions and finite-step stability, wraps it with `quiet_wrap`, and checks cross-prompt generalization with `prefix_token_split`.
+Pick a zero-indexed `cut_layer`. Edits are added to the input residual stream of that decoder block at the final prompt token. Load the model in `float32` with `attn_implementation="eager"` so exact forward directional derivatives (`torch.func.jvp`) work cleanly.
 
-You can run the full script directly from the repository root:
-
-```bash
-python examples/worked_example.py
-```
-
-### Step 1: Load the model and attach `FisherAuditor`
-
-Pick a zero-indexed `cut_layer`—edits are added to the **input** residual stream of that decoder block. Load the model in `float32` with `attn_implementation="eager"` so exact forward directional derivatives (`torch.func.jvp`) work cleanly.
+The snippet below builds a difference-of-means steering vector (`science - law`) from the bundled `datasets/linguistic_contrasts.json` split, audits it on a held-out prompt, wraps it with `quiet_wrap`, and checks prefix vs. final-token variance with `prefix_token_split`. See [`examples/worked_example.py`](examples/worked_example.py) for the complete runnable script.
 
 ```python
 import json
@@ -56,7 +44,6 @@ from pathlib import Path
 import numpy as np
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
-
 from fisher_audit import FisherAuditor, audit_vector, prefix_token_split, quiet_wrap
 
 device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
@@ -64,60 +51,40 @@ model_name = "Qwen/Qwen2.5-1.5B-Instruct"
 
 tokenizer = AutoTokenizer.from_pretrained(model_name)
 model = AutoModelForCausalLM.from_pretrained(
-    model_name,
-    torch_dtype=torch.float32,
-    attn_implementation="eager",
+    model_name, torch_dtype=torch.float32, attn_implementation="eager",
 ).to(device)
-
-# Attach the auditor at layer 20 (equivalent to FisherAuditor(HFSuffixAdapter(model, tokenizer, 20)))
 auditor = FisherAuditor.from_model(model, tokenizer, cut_layer=20, device=device)
-```
 
-### Step 2: Build a steering vector via Difference of Means (CAA)
+# 1. Build a unit difference-of-means steering vector (science - law)
+data = json.loads(Path("datasets/linguistic_contrasts.json").read_text())["families"]["domain"]
+sci_states = [auditor.prepare_prompt(r["prompt"]) for r in data["train"] if r["frame_condition"] == "science"]
+law_states = [auditor.prepare_prompt(r["prompt"]) for r in data["train"] if r["frame_condition"] == "law"]
+v = np.mean([s.h_cut.cpu().double().numpy() for s in sci_states], axis=0) \
+  - np.mean([s.h_cut.cpu().double().numpy() for s in law_states], axis=0)
+v = v / np.linalg.norm(v)
 
-Here we use the bundled `domain` split in `datasets/linguistic_contrasts.json` (16 science prompts vs. 16 law prompts). Replace these with your own positive/negative prompt lists—or plug in any probe or SAE vector of shape `(hidden_size,)`.
-
-```python
-dataset = json.loads(Path("datasets/linguistic_contrasts.json").read_text())["families"]["domain"]
-science_prompts = [r["prompt"] for r in dataset["train"] if r["frame_condition"] == "science"]
-law_prompts = [r["prompt"] for r in dataset["train"] if r["frame_condition"] == "law"]
-
-# Prepare each prompt once; state.h_cut holds the final-token residual entering layer 20
-science_states = [auditor.prepare_prompt(p) for p in science_prompts]
-law_states = [auditor.prepare_prompt(p) for p in law_prompts]
-
-h_science = np.mean([s.h_cut.detach().cpu().double().numpy() for s in science_states], axis=0)
-h_law = np.mean([s.h_cut.detach().cpu().double().numpy() for s in law_states], axis=0)
-
-v = h_science - h_law
-v = v / np.linalg.norm(v)  # unit direction of shape (1536,)
-```
-
-### Step 3: Audit what `v` actually disturbs (`audit_vector`)
-
-Before tuning steering strength, inspect `v` on a held-out test prompt. Passing `task_margins=(charge_id, council_id)` also measures alignment with the exact task gradient $\nabla_h (z_{\text{' charge'}} - z_{\text{' council'}})$ and checks finite-step margin shifts alongside `QBR`.
-
-```python
-test_prompt = dataset["val"][0]["prompt"]
-# "The laboratory used a battery and two metal plates. The first speaker talked at length about the"
-
-charge_id = tokenizer.encode(" charge", add_special_tokens=False)[0]
-council_id = tokenizer.encode(" council", add_special_tokens=False)[0]
-task_pair = (charge_id, council_id)
-
-report = audit_vector(
-    auditor,
-    [test_prompt],
-    v,
-    top_k=5,
-    eta=0.3,
-    eval_rel_steps=(0.04, 0.08, 0.12, 0.18),
-    task_margins=task_pair,
+# 2. Audit affected tokens, task-gradient alignment, and finite-step QBR
+prompt = data["val"][0]["prompt"]
+task_pair = (
+    tokenizer.encode(" charge", add_special_tokens=False)[0],
+    tokenizer.encode(" council", add_special_tokens=False)[0],
 )
+report = audit_vector(auditor, [prompt], v, top_k=5, eta=0.3, task_margins=task_pair)
 print(report.summary())
+
+# 3. Rotate v to reduce unwanted KL changes and apply a finite edit
+state = auditor.prepare_prompt(prompt)
+wrapped = quiet_wrap(auditor, state, vector=v, eta=0.3, rel_step=0.08)
+edit = torch.as_tensor(wrapped["edit_vector"], device=state.h_cut.device, dtype=state.h_cut.dtype)
+with torch.no_grad():
+    edited_logits = auditor.adapter.suffix_logits(state, state.h_cut + edit)
+
+# 4. Check how much task-gradient variation comes from earlier prompt tokens
+val_states = [auditor.prepare_prompt(r["prompt"]) for r in data["val"][:4]]
+split = prefix_token_split(auditor, sci_states + law_states, val_states, margin_fn=task_pair)
 ```
 
-Actual output on `Qwen/Qwen2.5-1.5B-Instruct`:
+Running `python examples/worked_example.py` on `Qwen/Qwen2.5-1.5B-Instruct` produces:
 
 ```text
 Fisher vector audit on 1 prompt
@@ -127,148 +94,25 @@ Cosine with mean task gradient +0.146
 Prompt 1 · colliding tokens ' battery', ' history', ' dangers' · wrapped/base curvature 0.235
 ```
 
-Inspecting `report.per_prompt[0]` reveals the full breakdown:
+- **`Mean top-10 curvature share 61.9%`:** 10 out of 151,936 vocabulary tokens account for 61.9% of the second-order KL sum $\sum_t p_t (a_t - \bar{a})^2$, with `' battery'` alone accounting for 40.9%.
+- **`wrapped/base curvature 0.235`:** Rotating `v` by less than 8° (`cos = 0.991`) reduces that second-order KL sum to 23.5% of the raw vector's value and reduces `' battery'`'s term to 5.9% of its original value. At an 8% step (`rel_step=0.08`), measured KL drops 4.6x (`0.0226` -> `0.0049` nats); matching the raw 8% edit's KL budget with `kl_target` increases the `' charge' - ' council'` logit-margin shift by 1.30x (`+0.73` -> `+0.96`).
+- **`prefix_token_split`:** Across the four held-out prompts sharing that readout, `token_share` is `+51.5%` and `prefix_share` is `+48.5%`.
 
-```text
-Cosine(base, wrapped) = 0.9906  |  Linear efficiency (base -> wrapped): +3.66 -> +4.66
+## Scope (`v0.1.0`)
 
-Top colliding tokens (full-vocabulary local KL share):
-  Token            Clean p   KL share   After wrap
-  ' battery'        0.1090     40.9%        5.9%
-  ' history'        0.0486      9.0%       16.7%
-  ' dangers'        0.0135      3.5%        6.2%
-  ' properties'     0.0165      2.4%       42.3%
-  ' importance'     0.0785      1.3%        0.4%
+- Edits the residual stream at the **final prompt token** (`prompt_ids[:, -1]`). Earlier token positions and per-head interventions are not built into `HFSuffixAdapter`.
+- Requires `torch.float32` and `attn_implementation="eager"` for exact suffix derivatives.
+- `quiet_wrap` relies on the second-order Taylor approximation to KL; for large single-token edits where `QBR > 2`, higher-order nonlinearities dominate and `quiet_wrap` emits a warning.
 
-Finite-step check (QBR ~ 1 means quadratic local geometry still holds):
-    Step    Base KL    Wrap KL   Base dMargin   Wrap dMargin   Base QBR   Wrap QBR
-     4%    0.00570    0.00128        +0.3789        +0.2338       1.00       0.95
-     8%    0.02264    0.00491        +0.7332        +0.4530       0.99       0.91
-    12%    0.05046    0.01063        +1.0646        +0.6602       0.98       0.88
-    18%    0.11150    0.02284        +1.5238        +0.9547       0.96       0.84
-```
+## Tests & Benchmarks
 
-What this tells you immediately:
-
-- **Top-10 curvature share (61.9%):** Nearly two-thirds of `v`'s local probability disturbance across 151,936 tokens is concentrated in just 10 words—and `' battery'` alone absorbs **40.9%**.
-- **Wrapped/base curvature (0.235):** Rotating `v` by less than 8° (`cos = 0.9906`) cuts its local probability disturbance to **23.5%** of the original level and reduces the `' battery'` collision to **5.9%** of its original size, while raising linear task efficiency (`margin slope / sqrt(curvature)`) from **+3.66** to **+4.66**.
-- **QBR stays near 1 (`0.84–1.00`):** Across 4%–18% steps, the edit remains well inside the smooth local quadratic regime on this open-ended prompt.
-
-### Step 4: Rotate out collisions and apply the edit (`quiet_wrap`)
-
-`quiet_wrap` supports two sizing modes: a fixed Euclidean step (`rel_step`, as a fraction of $\|h_{\text{cut}}\|$) or an exact empirical KL budget (`kl_target`). For sharp multiple-choice prompts, also pass `protect_tokens=["A", "B"]` so off-target Fisher regularization leaves probability shifts inside `{A, B}` unpenalized.
-
-```python
-state = auditor.prepare_prompt(test_prompt)
-
-# Mode A: fixed 8% Euclidean step -> cuts collateral KL sharply
-wrapped = quiet_wrap(auditor, state, vector=v, eta=0.3, rel_step=0.08)
-
-# Mode B: match the raw 8% edit's KL budget (0.02264 nats) -> get more task gain at equal KL
-raw_kl = report.per_prompt[0]["qbr_profile"]["0.08"]["base"]["kl_actual"]
-kl_matched = quiet_wrap(auditor, state, vector=v, eta=0.3, kl_target=raw_kl)
-
-# Apply the returned edit vector directly through the suffix adapter
-edit = torch.as_tensor(kl_matched["edit_vector"], device=state.h_cut.device, dtype=state.h_cut.dtype)
-with torch.no_grad():
-    edited_logits = auditor.adapter.suffix_logits(state, state.h_cut + edit)
-```
-
-Actual comparison on `Qwen/Qwen2.5-1.5B-Instruct`:
-
-```text
-Step 4a: quiet_wrap at fixed rel_step=8% (alpha=5.935)
-  KL divergence:   raw = 0.02264 nats  ->  wrapped = 0.00491 nats  (4.6x lower)
-  Margin shift:    raw = +0.7332  ->  wrapped = +0.4530
-  Colliding token ' battery' prob: clean = 0.1090, raw = 0.1609, wrapped = 0.1206
-  Warnings: none
-
-Step 4b: quiet_wrap matched to raw KL budget (0.02264 nats)
-  Calibrated step: rel_step = 18.0%, actual KL = 0.02294 nats, QBR = 0.84
-  Margin shift:    raw = +0.7332  ->  KL-matched wrapped = +0.9567  (1.30x at equal KL)
-  Warnings: none
-```
-
-At equal step size, wrapping cuts collateral KL **4.6×** and prevents the spurious probability jump on `' battery'` (`0.1090 → 0.1206` instead of `0.1609`). At equal KL budget, wrapping delivers **1.30×** larger margin shift (`+0.9567` vs. `+0.7332`). If an edit ever hits the step cap or exceeds `QBR > 2`, `wrapped["warnings"]` flags it automatically.
-
-### Step 5: Check if a last-token vector can generalize across prompts (`prefix_token_split`)
-
-Finally, check how much of the task gradient's cross-prompt variation comes from the final token's activation versus earlier cached prompt tokens:
-
-```python
-val_states = [auditor.prepare_prompt(r["prompt"]) for r in dataset["val"][:4]]
-split = prefix_token_split(auditor, science_states + law_states, val_states, margin_fn=task_pair)
-print(f"Final-token share: {split['token_share']:+.1%}, Prefix share: {split['prefix_share']:+.1%}")
-```
-
-Actual output on `Qwen/Qwen2.5-1.5B-Instruct`:
-
-```text
-Step 5: Cross-prompt task-gradient decomposition (prefix_token_split)
-  Final-token share: +51.5%
-  Prefix share:      +48.5%
-  Jensen share:      +0.0%
-```
-
-Nearly half (**48.5%**) of the task gradient's variation across these prompts comes from earlier cached prefix context rather than the final token's activation—a structural ceiling on any single static last-token steering vector.
-
----
-
-## The Three Core Functions
-
-| Function | What it does | When to use it |
-| :--- | :--- | :--- |
-| `audit_vector(auditor, prompts, vector, ...)` | Ranks the exact vocabulary tokens disturbed by `vector`, measures alignment with optional task gradients, and checks `QBR` across finite step sizes. | Run first on any new steering vector, probe, or SAE direction before tuning doses. |
-| `quiet_wrap(auditor, state, vector, ...)` | Solves a small 8-step linear system to rotate `vector` away from prompt-specific colliding words, then scales to a chosen step size (`rel_step`) or KL budget (`kl_target`). Supports `protect_tokens`. | Use for small-to-moderate edits, diffuse next-token distributions, or protecting unrelated queries from side effects. |
-| `prefix_token_split(auditor, train_prompts, val_prompts, margin_fn)` | Splits cross-prompt variation in the task gradient into the share caused by the **final token's activation** vs. the share caused by **earlier prompt tokens** (the cached prefix). | Run when a final-token steering vector generalizes poorly across prompts—if prefix share is high, editing only the last token is structurally limited. |
-
----
-
-## How the Math Works
-
-Hold all earlier prompt tokens fixed and let $h \in \mathbb{R}^d$ be the activation vector entering `cut_layer` at the final prompt token. The remaining layers map $h$ to next-token scores $z(h) \in \mathbb{R}^V$ and probabilities $p(h) = \operatorname{softmax}(z(h))$.
-
-1. **Per-token side-effect score:** Move $h$ slightly in unit direction $u$. Let $a_t = \nabla_h z_t(h)^\top u$ be how fast token $t$'s score changes (computed for all $V$ tokens at once in a single forward directional derivative), and let $\bar{a} = \sum_t p_t a_t$ be its probability-weighted average. Then for a small edit $\delta = \alpha u$, the KL divergence $\operatorname{KL}(p(h) \,\Vert{}\, p(h + \delta))$ grows quadratically as $\frac{1}{2}\alpha^2 \sum_{t=1}^V c_t(u)$, where each token's exact contribution is:
-
-   $$c_t(u) = p_t (a_t - \bar{a})^2 \ge 0.$$
-
-   `audit_vector` ranks tokens by $c_t(u)$.
-
-2. **Quiet wrapping (`F_full` and target-protected `F_off`):** The quadratic form $u^\top F(h) u = \sum_t c_t(u)$ defines the local pullback Fisher matrix $F(h)$. Given a steering vector $v$ and relative damping $\eta > 0$ (typically `0.1`–`0.3`), `quiet_wrap` computes the locally minimum-KL rotation:
-
-   $$u_{\text{wrapped}} \propto \big(F(h) + \eta\,\lambda_{\max} I\big)^{-1} v$$
-
-   using 8 matrix-free Lanczos steps (never forming the $d \times d$ matrix). When `protect_tokens` ($T$) is passed, `fisher-audit` uses the exact KL chain rule $\operatorname{KL}_{\text{full}} = \operatorname{KL}_{\text{target}} + \operatorname{KL}_{\text{off}}$ to penalize only off-target distortion ($\operatorname{KL}_{\text{off}}$), leaving probability shifts *inside* $T$ completely unpenalized.
-
-3. **Quadratic Breakdown Ratio (`QBR`):** For any finite edit $\delta$,
-
-   $$\operatorname{QBR} = \frac{\operatorname{KL}_{\text{actual}}(h + \delta)}{\frac{1}{2}\,\delta^\top F(h)\,\delta}.$$
-
-   Values near `1` mean the edit stays inside the local quadratic approximation; values $\gg 1$ mean it has hit higher-order nonlinear walls.
-
----
-
-## When Fisher Wrapping Helps — and When It Doesn't
-
-`fisher-audit` is designed as a diagnostic tool:
-
-- **Works well:** Auditing any steering vector or final-token patch; small-to-moderate edits on open-ended text (improved 24-token trajectory efficiency in 64/64 tests and raised 16-step sustained steering by ~25% when recomputed per token); shielding unrelated neutral prompts from collateral KL damage.
-- **Does not solve:** Large single-token jumps (18%–45% of activation norm) needed to flip entrenched answers on hard forced-choice prompts—once `QBR` spikes, the local low-curvature valley hits nonlinear walls and loses its Pareto advantage over unwrapped gradient steering.
-- **Current scope (`v0.1.0`):** Cuts the residual stream at the **final prompt token** (`prompt_ids[:, -1]`). Patching earlier token positions or individual attention heads is not yet built into `HFSuffixAdapter`.
-
----
-
-## Running Tests & Reproducing Benchmarks
-
-### Unit tests (CPU, ~3 seconds, zero downloads)
-Verifies forward parity, operator symmetry, positive semidefiniteness, small-dose KL agreement, additive token closure, and zero target damping on tiny synthetic Qwen2, Llama, Mistral, and Gemma2 models:
+Run the CPU unit tests (~3 seconds, zero model downloads):
 
 ```bash
 python -m pytest -v tests/test_operators_synthetic.py
 ```
 
-### Multi-suite replication (local MPS or cloud GPU)
-Run the frozen sycophancy, token-entanglement, and prefix-vs-token benchmarks on any supported HuggingFace model (`--device auto` selects CUDA, then Apple Metal, then CPU):
+Run the frozen sycophancy, token-entanglement, and prefix-vs-token replication suites (`--device auto` selects CUDA, then Apple Metal, then CPU):
 
 ```bash
 export HF_HOME=/tmp/hf_cache
@@ -280,7 +124,7 @@ python scripts/run_replication.py \
   --quick-smoke \
   --output-dir results/smoke
 
-# Full replication (e.g., on a 48GB+ cloud GPU for a 7B model)
+# Full replication (e.g. 7B model on a 48GB+ CUDA GPU)
 python scripts/run_replication.py \
   --model Qwen/Qwen2.5-7B-Instruct \
   --device cuda \
@@ -288,11 +132,7 @@ python scripts/run_replication.py \
   --output-dir results/qwen2.5_7b
 ```
 
-Use `--suites sycophancy,entanglement,prefix_token` to run a subset.
-
-*(Optional regression check against archived local Qwen2.5-1.5B runs: `python -m pytest -v tests/test_qwen15b_parity.py`; skips automatically if the local archive is absent.)*
-
----
+Use `--suites sycophancy,entanglement,prefix_token` to run a subset. Optional regression checks against local archived 1.5B runs live in `tests/test_qwen15b_parity.py` (automatically skipped if local archives are absent).
 
 ## License
 
