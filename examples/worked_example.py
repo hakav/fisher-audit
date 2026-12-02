@@ -104,7 +104,7 @@ def main():
     print(f"\nCosine(raw, wrapped) = {row['cosine_to_base']:.4f}  |  "
           f"Steering efficiency (margin slope / sqrt(KL curvature)): "
           f"{row['e_lin_base']:+.2f} -> {row['e_lin_wrapped']:+.2f}")
-    print("\nTop colliding tokens (words absorbing the most tiny-step KL change):")
+    print("\nTop KL tokens (words absorbing the most tiny-step KL change):")
     print(f"  {'Token':<14} {'Clean prob':>10} {'Share of KL':>12} {'Left after wrap':>16}")
     for item in row["top_tokens"]:
         print(f"  {item['token_repr']:<14} {item['probability']:>10.4f} "
@@ -157,7 +157,7 @@ def main():
           f"  ({base_entry['kl_actual'] / wrapped['kl_actual']:.1f}x lower)")
     print(f"  Margin shift:    raw = {base_entry['margin_shift']:+.4f}"
           f"  ->  wrapped = {wrap_entry['margin_shift']:+.4f}")
-    print(f"  Colliding token {top_tok_repr} prob: "
+    print(f"  Top KL token {top_tok_repr} prob: "
           f"clean = {clean_probs[top_tok_id]:.4f}, "
           f"raw = {raw_probs[top_tok_id]:.4f}, "
           f"wrapped = {wrap_probs[top_tok_id]:.4f}")

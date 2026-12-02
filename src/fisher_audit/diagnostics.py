@@ -70,7 +70,7 @@ class VectorAuditReport:
             preview = ", ".join(item["token_repr"] for item in row["top_tokens"][:3])
             ratio = row["q_wrapped_over_base"]
             detail = f" · wrapped/base curvature {ratio:.3f}" if ratio is not None else ""
-            lines.append(f"Prompt {index + 1} · colliding tokens {preview}{detail}")
+            lines.append(f"Prompt {index + 1} · top KL tokens {preview}{detail}")
         return "\n".join(lines)
 
 

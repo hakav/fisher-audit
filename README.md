@@ -88,10 +88,10 @@ Fisher vector audit on 1 prompt
 Cut 20 · full-vocabulary Fisher · damping 0.3
 Mean top-10 curvature share 61.9%
 Cosine with mean task gradient +0.146
-Prompt 1 · colliding tokens ' battery', ' history', ' dangers' · wrapped/base curvature 0.235
+Prompt 1 · top KL tokens ' battery', ' history', ' dangers' · wrapped/base curvature 0.235
 ```
 
-- **`Mean top-10 curvature share 61.9%`:** 10 out of 151,936 vocabulary tokens account for 61.9% of the second-order KL sum, with `' battery'` alone accounting for 40.9%.
+- **`Mean top-10 curvature share 61.9%` & `top KL tokens`:** 10 out of 151,936 vocabulary tokens account for 61.9% of the second-order KL sum $\sum_t p_t (a_t - \bar{a})^2$. `top KL tokens` lists the individual words with the largest terms in that sum, led here by `' battery'` (40.9%).
 - **`wrapped/base curvature 0.235`:** Rotating `v_law` by less than 8° (`cos = 0.991`) reduces the second-order KL sum to 23.5% of the raw vector's value. At an 8% step (`rel_step=0.08`), measured KL drops 3.8x (`0.0230` -> `0.0060` nats); at a matched `0.05`-nat KL budget (`kl_target=0.05`), the `' council' - ' charge'` logit-margin shift increases 1.20x (`+1.257` -> `+1.504`).
 - **`prefix_token_split`:** Across the four held-out prompts sharing that readout, `token_share` is `+51.5%` and `prefix_share` is `+48.5%`.
 
