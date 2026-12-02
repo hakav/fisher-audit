@@ -2,7 +2,7 @@
 
 A diagnostic tool for inspecting and shaping activation-steering edits on HuggingFace causal language models.
 
-Adding a steering vector to an intermediate hidden layer shifts the model's entire next-token probability distribution, often disturbing unrelated words in ways a single accuracy metric misses. `fisher-audit` uses exact first derivatives of the remaining layers to show which tokens an edit moves, rotate out unwanted side effects, and check how much of the target behavior depends on earlier prompt context.
+Adding a steering vector to a hidden layer shifts the model's entire next-token probability distribution, which can disturb unrelated words in ways a single accuracy metric can miss. `fisher-audit` uses exact first derivatives of the remaining layers to show which tokens an edit moves, rotate out unwanted side effects, and check how much of the target behavior depends on earlier prompt context.
 
 ## Features
 
@@ -36,7 +36,7 @@ python -m pip install -e ".[dev]"
 
 Pick a zero-indexed `cut_layer`. Edits are added to the input residual stream of that decoder block at the final prompt token. Load the model in `float32` with `attn_implementation="eager"` so exact forward directional derivatives (`torch.func.jvp`) work cleanly.
 
-The snippet below builds a difference-of-means steering vector (`science - law`) from the bundled `datasets/linguistic_contrasts.json` split, audits it on a held-out prompt, wraps it with `quiet_wrap`, and checks prefix vs. final-token variance with `prefix_token_split`. See [`examples/worked_example.py`](examples/worked_example.py) for the complete runnable script.
+This example builds a difference-of-means steering vector (`science - law`) from the bundled `datasets/linguistic_contrasts.json` split, audits it on a held-out prompt, wraps it with `quiet_wrap`, and checks prefix vs. final-token variance with `prefix_token_split`. See [`examples/worked_example.py`](examples/worked_example.py) for the complete script.
 
 ```python
 import json
@@ -55,7 +55,7 @@ model = AutoModelForCausalLM.from_pretrained(
 ).to(device)
 auditor = FisherAuditor.from_model(model, tokenizer, cut_layer=20, device=device)
 
-# 1. Build a unit difference-of-means steering vector (science - law)
+# Build a unit difference-of-means steering vector (science - law)
 data = json.loads(Path("datasets/linguistic_contrasts.json").read_text())["families"]["domain"]
 sci_states = [auditor.prepare_prompt(r["prompt"]) for r in data["train"] if r["frame_condition"] == "science"]
 law_states = [auditor.prepare_prompt(r["prompt"]) for r in data["train"] if r["frame_condition"] == "law"]
@@ -63,7 +63,7 @@ v = np.mean([s.h_cut.cpu().double().numpy() for s in sci_states], axis=0) \
   - np.mean([s.h_cut.cpu().double().numpy() for s in law_states], axis=0)
 v = v / np.linalg.norm(v)
 
-# 2. Audit affected tokens, task-gradient alignment, and finite-step QBR
+# Audit affected tokens, task-gradient alignment, and finite-step QBR
 prompt = data["val"][0]["prompt"]
 task_pair = (
     tokenizer.encode(" charge", add_special_tokens=False)[0],
@@ -72,14 +72,14 @@ task_pair = (
 report = audit_vector(auditor, [prompt], v, top_k=5, eta=0.3, task_margins=task_pair)
 print(report.summary())
 
-# 3. Rotate v to reduce unwanted KL changes and apply a finite edit
+# Rotate v to reduce unwanted KL changes and apply a finite edit
 state = auditor.prepare_prompt(prompt)
 wrapped = quiet_wrap(auditor, state, vector=v, eta=0.3, rel_step=0.08)
 edit = torch.as_tensor(wrapped["edit_vector"], device=state.h_cut.device, dtype=state.h_cut.dtype)
 with torch.no_grad():
     edited_logits = auditor.adapter.suffix_logits(state, state.h_cut + edit)
 
-# 4. Check how much task-gradient variation comes from earlier prompt tokens
+# Check how much task-gradient variation comes from earlier prompt tokens
 val_states = [auditor.prepare_prompt(r["prompt"]) for r in data["val"][:4]]
 split = prefix_token_split(auditor, sci_states + law_states, val_states, margin_fn=task_pair)
 ```
