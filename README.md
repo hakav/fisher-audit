@@ -1,10 +1,10 @@
 # fisher-audit
 
-A diagnostic tool for inspecting and shaping activation-steering edits.
+A diagnostic tool for inspecting and shaping steering vector edits in LLMs.
 
-Adding a steering vector to a hidden layer shifts the model's entire next-token probability distribution, which can disturb unrelated words in ways a single accuracy metric misses. `fisher-audit` uses exact first derivatives of the remaining layers to show which tokens an edit moves, rotate out unwanted side effects, and check how much of the target behavior depends on earlier prompt context.
+Adding a steering vector to an intermediate layer of an LLM shifts the model's entire next-token probability distribution, which can disturb unrelated words in ways a single accuracy metric misses. `fisher-audit` uses exact first derivatives of the remaining layers to show which tokens an edit moves, rotate out unwanted side effects, and check how much of the target behavior depends on earlier prompt context.
 
-- See blog post [Analyzing steering vectors](https://hakav.github.io/blog/posts/fisher-audit/) for derivations, plots, and worked experiments
+- See blog post [Analyzing steering vectors](https://hakav.github.io/blog/posts/fisher-audit/) for background and worked experiments
 - Interactive notebook, including cells and figures from the blog, is at [`examples/worked_example.ipynb`](examples/worked_example.ipynb)
 
 ## Features
